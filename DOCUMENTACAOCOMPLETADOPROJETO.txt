@@ -1,0 +1,979 @@
+OBSERVAÇÃO: ESSA DOCUMENTAÇÃO ESTA BEM MAL ORGANIZADA E TALVEZ DESATUALIZADA, O OBJETIVO DELA É DAR O MAXIMO DE INFORMAÇOES POSSIVEL SOBRE O PROJETO, PARA QUE A IA TENHA UM MELHOR CONTEXTO SOBRE O PROJETO.
+
+//CHAT GPT, primeiramente estou enviando o codigo da placa esp32:
+(
+#include "secrets.h"               // Inclui o arquivo com as credenciais e certificados
+#include <WiFiClientSecure.h>      // Biblioteca para comunicação segura via Wi-Fi
+#include <PubSubClient.h>          // Biblioteca para MQTT
+#include <ArduinoJson.h>           // Biblioteca para manipulação de JSON
+#include "WiFi.h"                  // Biblioteca para funções de Wi-Fi
+#include <Adafruit_AHTX0.h>        // Biblioteca para o sensor de umidade e temperatura
+#include <time.h>                  // Biblioteca para manipulação de tempo
+
+#define LED_PIN 2                  // Define o pino do LED para simular a válvula de irrigação
+
+Adafruit_AHTX0 aht;                // Instancia o sensor de umidade e temperatura
+WiFiClientSecure net = WiFiClientSecure();  // Instancia o cliente seguro para conexão com AWS
+PubSubClient client(net);          // Instancia o cliente MQTT
+
+#define AWS_IOT_PUBLISH_TOPIC   "esp32/pub"  // Tópico para publicar mensagens
+#define AWS_IOT_SUBSCRIBE_TOPIC "esp32/sub"  // Tópico para se inscrever e receber mensagens
+
+float h;                           // Variável para armazenar umidade
+float t;                           // Variável para armazenar temperatura
+unsigned long ledOffTime = 0;      // Armazena o tempo em que o LED deve ser desligado
+bool ledOn = false;                // Flag para indicar se o LED está ligado
+
+// Função para configurar o NTP
+void initTime() {
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");  // Configura o ESP32 para usar servidores NTP
+  delay(1000);  // Aguarda a sincronização inicial
+}
+
+// Função para conectar ao AWS IoT
+void connectAWS() {
+  WiFi.mode(WIFI_STA);             // Configura o Wi-Fi para modo estação
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);  // Conecta-se à rede Wi-Fi
+
+  Serial.println("Connecting to Wi-Fi");
+  while (WiFi.status() != WL_CONNECTED) {
+    Serial.print(WiFi.status());   // Exibe o status da conexão
+    delay(500);                    // Aguarda meio segundo
+    Serial.print(".");
+  }
+
+  // Configura certificados para conexão segura com AWS IoT
+  net.setCACert(AWS_CERT_CA);
+  net.setCertificate(AWS_CERT_CRT);
+  net.setPrivateKey(AWS_CERT_PRIVATE);
+
+  client.setServer(AWS_IOT_ENDPOINT, 8883);  // Define o servidor MQTT e porta
+  client.setCallback(messageHandler);        // Define a função de callback para mensagens recebidas
+
+  Serial.println("Connecting to AWS IoT");
+  while (!client.connect(THINGNAME)) {
+    Serial.print(".");                   // Exibe um ponto enquanto tenta conectar
+    delay(1000);                         // Aguarda um segundo entre tentativas
+  }
+
+  if (!client.connected()) {
+    Serial.println("AWS IoT Timeout!");  // Exibe mensagem de timeout
+    return;
+  }
+
+  client.subscribe(AWS_IOT_SUBSCRIBE_TOPIC);  // Inscreve-se no tópico para receber mensagens
+  Serial.println("AWS IoT Connected!");      // Mensagem indicando que a conexão foi bem-sucedida
+}
+
+// Função para publicar uma mensagem no AWS IoT
+void publishMessage() {
+  StaticJsonDocument<200> doc;  // Cria um documento JSON com capacidade para 200 bytes
+
+  // Converte valores de umidade e temperatura para string com 2 casas decimais
+  char humidityStr[8];
+  char temperatureStr[8];
+  dtostrf(h, 6, 2, humidityStr);
+  dtostrf(t, 6, 2, temperatureStr);
+
+  doc["deviceId"] = THINGNAME;      // Adiciona o ID do dispositivo ao JSON
+  doc["humidity"] = humidityStr;    // Adiciona a umidade ao JSON
+  doc["temperature"] = temperatureStr;  // Adiciona a temperatura ao JSON
+
+  // Captura o timestamp atual como número de segundos desde a Epoch (1970-01-01T00:00:00Z)
+  time_t now;
+  struct tm timeinfo;
+  if (getLocalTime(&timeinfo)) {
+    time(&now);                     // Obtém o timestamp atual
+    doc["timestamp"] = now;        // Adiciona o timestamp como número (epoch time)
+
+    // Ajusta o timestamp para o horário de Brasília (UTC-3)
+    timeinfo.tm_hour -= 3;
+    mktime(&timeinfo);  // Recalcula o timestamp após o ajuste
+
+    // Adiciona o timestamp no formato ISO 8601 ajustado
+    char iso8601Buff[25];
+    strftime(iso8601Buff, sizeof(iso8601Buff), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+    doc["timestamp_iso8601"] = iso8601Buff;  // Adiciona o timestamp como string
+  } else {
+    Serial.println("Failed to obtain current time");  // Mensagem de falha ao obter o tempo
+    doc["timestamp"] = 0;  // Valor padrão em caso de falha
+    doc["timestamp_iso8601"] = "0000-00-00T00:00:00Z";  // Valor padrão em caso de falha
+  }
+
+  char jsonBuffer[512];
+  serializeJson(doc, jsonBuffer);  // Serializa o documento JSON para o buffer
+
+  client.publish(AWS_IOT_PUBLISH_TOPIC, jsonBuffer);  // Publica a mensagem no tópico MQTT
+}
+
+// Função de callback para mensagens recebidas
+void messageHandler(char* topic, byte* payload, unsigned int length) {
+  Serial.print("incoming: ");
+  Serial.println(topic);  // Exibe o tópico da mensagem recebida
+
+  StaticJsonDocument<200> doc;  // Cria um documento JSON para deserializar a mensagem
+  deserializeJson(doc, payload, length);  // Deserializa o payload JSON
+  const char* command = doc["command"];  // Obtém o comando do JSON
+  int duration = doc["duration"]; // Obtém a duração em minutos do JSON
+  Serial.println(command);  // Exibe o comando recebido
+
+  if (strcmp(command, "on") == 0) {
+    digitalWrite(LED_PIN, HIGH);  // Liga o LED se o comando for "on"
+    ledOn = true;
+    ledOffTime = millis() + (duration * 60000);  // Define o tempo para desligar o LED conforme a duração configurada
+  } else if (strcmp(command, "off") == 0) {
+    digitalWrite(LED_PIN, LOW);  // Desliga o LED se o comando for "off"
+    ledOn = false;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);  // Inicia a comunicação serial a 115200 bps
+  pinMode(LED_PIN, OUTPUT);  // Define o pino do LED como saída
+  digitalWrite(LED_PIN, LOW);  // Garante que o LED esteja apagado
+
+  if (!aht.begin()) {
+    Serial.println("Could not find AHT? Check wiring");  // Mensagem de erro se o sensor não for encontrado
+    while (1) delay(10);  // Loop infinito em caso de erro
+  }
+
+  initTime();  // Configura o NTP para obter a hora atual
+  connectAWS();  // Conecta ao AWS IoT
+}
+
+void loop() {
+  sensors_event_t humidity, temp;  // Estruturas para armazenar dados do sensor
+  aht.getEvent(&humidity, &temp);  // Obtém os dados do sensor
+
+  h = humidity.relative_humidity;  // Armazena a umidade
+  t = temp.temperature;           // Armazena a temperatura
+
+  if (isnan(h) || isnan(t)) {
+    Serial.println(F("Failed to read from AHT sensor!"));  // Mensagem de erro se a leitura falhar
+    return;
+  }
+
+  Serial.print(F("Umidade: "));
+  Serial.print(h);  
+  Serial.print(F("%  Temperatura: "));
+  Serial.print(t);  
+  Serial.println(F("°C "));  // Exibe os valores de umidade e temperatura
+
+  // Verifica se é hora de desligar o LED
+  if (ledOn && millis() > ledOffTime) {
+    digitalWrite(LED_PIN, LOW);  // Desliga o LED
+    ledOn = false;
+  }
+
+  publishMessage();  // Publica os dados no AWS IoT
+  client.loop();     // Mantém a conexão MQTT
+  delay(2000);       // Aguarda 10 segundos antes da próxima leitura
+}
+
+
+),
+//Chat gpt, o próximo arquivo é onde fica os dados sensíveis que a placa esp32 usa para se conectar a internet e ter acesso a aws.
+Arquivo secrets.h: (
+#include <pgmspace.h>
+ 
+#define SECRET
+#define THINGNAME "ESP32"                         
+
+const char WIFI_SSID[] = "PRIMCIPAL";
+const char WIFI_PASSWORD[] = "16160248";
+const char AWS_IOT_ENDPOINT[] = "a39ub0vpt280b2-ats.iot.us-east-2.amazonaws.com";
+ 
+// Amazon Root CA 1
+static const char AWS_CERT_CA[] PROGMEM = R"EOF(
+-----BEGIN CERTIFICATE-----
+MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF
+ADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6
+b24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL
+MAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv
+b3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj
+ca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM
+9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw
+IFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6
+VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L
+93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm
+jgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC
+AYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA
+A4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI
+U5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs
+N+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv
+o/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU
+5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy
+rqXRfboQnoZsG4q5WTP468SQvvG5
+-----END CERTIFICATE-----
+)EOF";
+ 
+// Device Certificate
+static const char AWS_CERT_CRT[] PROGMEM = R"KEY(
+-----BEGIN CERTIFICATE-----
+MIIDWjCCAkKgAwIBAgIVALTEPZE0HQCHX0McwvF7BaOZ63+gMA0GCSqGSIb3DQEB
+CwUAME0xSzBJBgNVBAsMQkFtYXpvbiBXZWIgU2VydmljZXMgTz1BbWF6b24uY29t
+IEluYy4gTD1TZWF0dGxlIFNUPVdhc2hpbmd0b24gQz1VUzAeFw0yNDA1MTgwMDUx
+NTNaFw00OTEyMzEyMzU5NTlaMB4xHDAaBgNVBAMME0FXUyBJb1QgQ2VydGlmaWNh
+dGUwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDYNdGUbRoDDRG+SFPc
+L0hV2FoJDGa8Qxdw/8zrwQWIhJs2ehgTFHJLasPELYT1fSnsnlJPmxacC8ZNWyDq
+IBMldeQdwFBzGazP/XE6KR1jCTzOYpiVDtkDFFhAFHemKnncid+e8cV5JLUK19bc
+VzFvV7a3fl+p/b7aPgdGjA1UHo3POSYwU88rasKWtAgnqpNJSvbk7Bzl32xFqWQX
+Tfpp37NBl6dC0BdQIlVN9Tg1UK1PEK8qV4IkADc3vB+yFcA4E9pEueyZMWP4F/QA
+rlYHGt2trg74eTEUemgOhI5sWW18xLX6lOcXl5VzOF88DoQGP2R8o3yDPLJL1lUg
+rpGnAgMBAAGjYDBeMB8GA1UdIwQYMBaAFN0WekCNkdEQdR47z8lkYFx1vtxlMB0G
+A1UdDgQWBBROextJBw1hUCRlwa0SgkNiD8fUEzAMBgNVHRMBAf8EAjAAMA4GA1Ud
+DwEB/wQEAwIHgDANBgkqhkiG9w0BAQsFAAOCAQEAB3dGoR+ZX6aTu9+V84iAoGs8
+/7vCtV82/iNer0B9yLrwy9j3JG8p8F95qdpVsRatOd2ixtEFFm2MhEKmMyX17ttT
+XT7BSpxs8yHhokDGnLjjjOXgT/o5vQBWlWUBht8lKbnb1+KNNZQolaK6xFESGrr1
+KEaK19sncoWHSQZcdJsTmUfGXewWDiLpnju3DhnEnuf44wp89T72kAGs/M+tUVNc
+F4xEN4qu4dwo+syb3UogZLcPJdR9xAssK1wb+GedSClWizQn+9gntwEd4DpRqqQL
+KhTCiwAcR6ecbXAYV5N06LAxjlP33SeaK9CAt3/2ocufT19ZIZrT6Vb/r7Itrg==
+-----END CERTIFICATE-----
+)KEY";
+ 
+// Device Private Key
+static const char AWS_CERT_PRIVATE[] PROGMEM = R"KEY(
+-----BEGIN RSA PRIVATE KEY-----
+MIIEpQIBAAKCAQEA2DXRlG0aAw0RvkhT3C9IVdhaCQxmvEMXcP/M68EFiISbNnoY
+ExRyS2rDxC2E9X0p7J5ST5sWnAvGTVsg6iATJXXkHcBQcxmsz/1xOikdYwk8zmKY
+lQ7ZAxRYQBR3pip53InfnvHFeSS1CtfW3Fcxb1e2t35fqf2+2j4HRowNVB6Nzzkm
+MFPPK2rClrQIJ6qTSUr25Owc5d9sRalkF036ad+zQZenQtAXUCJVTfU4NVCtTxCv
+KleCJAA3N7wfshXAOBPaRLnsmTFj+Bf0AK5WBxrdra4O+HkxFHpoDoSObFltfMS1
++pTnF5eVczhfPA6EBj9kfKN8gzyyS9ZVIK6RpwIDAQABAoIBAHUEe8/HVMK9+hJw
+duK+vHmpxOEM0zWlYjSIXdJi/6mpi4/qeMkq0ck7mYS91i4/dcdY0NfA6nW+ca9A
+WQoeHf6yVao8gc4p4TwYwYVm5z7Iqx5QgqB6Dr357uGPsko+xwGzpVITLHuqgEnE
+E8fhcSH/6SZawU/xw6++zpVCC5ywhTo/bewFn9w6zLwZsYXjvqomlKLuLCa9Eze+
+PNLCHESSX/qlS8gw9bO4TTADRLxhnD0zRqRKC2VUQKvEE9kNskipR8Oj4MbvE+56
+8+O1fBUg/qXcHEUsrCybzkcpVogEEbkHYwpi3r/0onjPGhc479z5u1oIk0co6+FU
+FjlW4nECgYEA/srGZAFd65TaX1hbWOdgIQEXkbeMTZqkmcwyKSdcgPBJ/xaYtAu+
+yT/mrW0Z3mDDbHIJ3uZVvg5ophrloMbFB2PjLmoFYr5oUFjDNAY9VxnbswUNhnFH
+SbK0YM4Rg30x23I0GQZxOlK1ZVS5HRx/VdHnXSrc15KbuDf6S/PEGysCgYEA2Tw4
+JvwyYsYMrZ6Fn2PveYduKvN4f/CHCbIj88CelTas1rPxhc2z/+T43BYlho02e1F1
+7unqLo84vr2e99hhV1WHSoOm5QhxjXgbAiC9wt+y/heutRB9xwnz6PI+qUmzBrz4
+XpUz59+T63UFn+6pVBFBhcFFNofUykDlaD8q9XUCgYEA56zrve08QETGV2HZFbq1
+Pu1mR/pU2g+eUbZJegAvbZKQRiF+0l/Hp+ix0MnedsUXjRkYfpSELF+fqkHUwF9c
+sn6SCRcgNIwb/8rmG/z8c6GwklQq2y9PeeTDfS6C4EPLPNXYJ1UjSbwA8tWZyK2r
+3xYQwTeDPYUykMxdjAhoLacCgYEAlvsol8feiRHXC/BKNJ5zeUasRgPTszAL2qxK
+Goa8cT5/3/VOns16Fhcg824dBKguvoS+b5952IRITyFhVCa6eMWD80EPBM3ahhV8
+x/zThpaNQ9ZX4ZYlpOmA8V00Odp0J/G8uZf/bF/S4eoCT8bDPx+DJ6BNJ3o+ZZe3
+Gb4VcGUCgYEAvhOSDs5br/8+pGTkrIomEcYX3DKffhf+1+5VyrZWKrVCaMUGMB5W
+C5WEi4n5wu/04VO5BwVapayFrDsriUYIxsW8vRE9cWyksjHG734JENaGEp3g4bps
+O1172tbkxMoy/qkqqDe478GyVzUe4XKamL+M+WTjxmxAA+HLan8Ryck=
+-----END RSA PRIVATE KEY-----
+)KEY";
+),
+
+//chat gpt, Agora vou enviar o código de cada uma das funções lambda:
+
+GetSensorDataByTimestampISO:(
+import json
+import boto3
+from boto3.dynamodb.conditions import Key
+
+def lambda_handler(event, context):
+    # Inicializa o recurso do DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('SensorData')  # Substitua pelo nome correto da tabela
+
+    # Log completo do evento recebido para depuração
+    print("Event received:", json.dumps(event))
+
+    # Obtém os parâmetros do corpo da requisição em JSON
+    try:
+        body = json.loads(event.get('body', '{}'))
+        start_time = body.get('start_time')
+        end_time = body.get('end_time')
+    except json.JSONDecodeError as e:
+        print(f"Error parsing JSON: {str(e)}")
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Invalid JSON format.")
+        }
+
+    # Log para verificar os valores recebidos
+    print(f"Received start_time: {start_time}, end_time: {end_time}")
+
+    # Verifica se ambos os valores estão presentes e são strings corretamente formatadas
+    if not start_time or not end_time or not isinstance(start_time, str) or not isinstance(end_time, str):
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Both start_time and end_time must be provided in ISO8601 format as strings.")
+        }
+
+    try:
+        # Realiza a consulta no DynamoDB usando o campo timestamp_iso8601
+        response = table.scan(
+            FilterExpression=Key('timestamp_iso8601').between(start_time, end_time)
+        )
+        data = response.get('Items', [])
+
+        # Log dos dados retornados para verificação
+        print(f"Data retrieved: {data}")
+
+        return {
+            'statusCode': 200,
+            'body': json.dumps(data, default=str)
+        }
+    except Exception as e:
+        # Log do erro para depuração
+        print(f"Error querying DynamoDB: {str(e)}")
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying DynamoDB: {str(e)}")
+        }
+),
+
+GetScheduleById:
+(
+import json
+import boto3
+from boto3.dynamodb.conditions import Key
+from decimal import Decimal
+
+def lambda_handler(event, context):
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('IrrigationSchedules')
+
+    # Função para converter Decimal para float
+    def convert_decimal(item):
+        if isinstance(item, list):
+            return [convert_decimal(i) for i in item]
+        elif isinstance(item, dict):
+            return {k: convert_decimal(v) for k, v in item.items()}
+        elif isinstance(item, Decimal):
+            return float(item)
+        else:
+            return item
+
+    # Recebe o ScheduleID da query string, se fornecido
+    schedule_id = event.get('queryStringParameters', {}).get('ScheduleID')
+    
+    # Depuração para garantir que o ScheduleID foi recebido corretamente
+    print(f"Received ScheduleID: {schedule_id}")
+    
+    # Se ScheduleID for fornecido, busca um agendamento específico
+    if schedule_id:
+        try:
+            response = table.get_item(Key={'ScheduleID': schedule_id})
+            item = response.get('Item', None)
+            if not item:
+                return {
+                    'statusCode': 404,
+                    'body': json.dumps({"message": "Schedule not found"})
+                }
+            item = convert_decimal(item)  # Converte Decimal para float
+        except Exception as e:
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error querying DynamoDB: {str(e)}")
+            }
+        return {
+            'statusCode': 200,
+            'body': json.dumps(item)
+        }
+    
+    # Se nenhum ScheduleID for fornecido, lista todos os agendamentos
+    try:
+        response = table.scan()
+        schedules = response.get('Items', [])
+        schedules = convert_decimal(schedules)  # Converte Decimal para float
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying DynamoDB: {str(e)}")
+        }
+
+    # Verifica se encontrou agendamentos
+    if not schedules:
+        return {
+            'statusCode': 404,
+            'body': json.dumps("No schedules found")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(schedules)
+    }
+
+
+),
+
+IrrigationScheduler:(
+import json
+import boto3
+from datetime import datetime, timedelta
+from uuid import uuid4  # Importação corrigida
+
+def lambda_handler(event, context):
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('IrrigationSchedules')
+
+    # Recebendo os dados do evento
+    body = event.get('body')
+    if not body:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Request body is missing")
+        }
+
+    # Converter o corpo do texto para um dicionário
+    try:
+        data = dict(item.split('=') for item in body.split('&'))
+    except Exception as e:
+        return {
+            'statusCode': 400,
+            'body': json.dumps(f"Error parsing request body: {str(e)}")
+        }
+
+    device_id = data.get('device_id')
+    start_time = data.get('start_time')
+    duration = data.get('duration')
+    days_of_week = data.get('days_of_week')
+
+    # Verificar se todos os parâmetros necessários estão presentes
+    if not all([device_id, start_time, duration, days_of_week]):
+        return {
+            'statusCode': 400,
+            'body': json.dumps("All parameters (device_id, start_time, duration, days_of_week) must be provided")
+        }
+
+    # Gerar um identificador único para o agendamento
+    schedule_id = str(uuid4())
+
+    # Adicionar a data de criação em UTC
+    created_at_utc = datetime.utcnow().isoformat() + 'Z'
+
+    # Ajustar para o horário de Brasília (UTC-3)
+    created_at_brt = datetime.utcnow() - timedelta(hours=3)
+    created_at_brt = created_at_brt.isoformat() + 'Z'
+
+    # Preparar os dados para serem salvos
+    item = {
+        'ScheduleID': schedule_id,
+        'DeviceID': device_id,
+        'StartTime': start_time,
+        'Duration': duration,
+        'DaysOfWeek': days_of_week,
+        'CreatedAt': created_at_brt  # Usando horário de Brasília
+    }
+
+    # Salvar os dados na tabela do DynamoDB
+    try:
+        table.put_item(Item=item)
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error saving item to DynamoDB: {str(e)}")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps({
+            'message': 'Schedule created successfully',
+            'schedule_id': schedule_id
+        })
+    }
+
+),
+
+DeleteScheduleById:
+(
+
+import json
+import boto3
+
+def lambda_handler(event, context):
+    # Inicializando o recurso DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('IrrigationSchedules')
+    
+    # Extrair o ScheduleID do corpo da requisição
+    try:
+        body = json.loads(event['body'])
+        schedule_id = body['schedule_id']
+    except KeyError:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Missing 'schedule_id' in request body")
+        }
+    except json.JSONDecodeError:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Invalid JSON format")
+        }
+
+    # Deletar o item da tabela do DynamoDB
+    try:
+        response = table.delete_item(
+            Key={
+                'ScheduleID': schedule_id
+            }
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error deleting item from DynamoDB: {str(e)}")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(f"Schedule with ID '{schedule_id}' deleted successfully")
+    }
+
+
+),
+DeleteMissedSchedule:(
+import json
+import boto3
+
+def lambda_handler(event, context):
+    # Inicializa o recurso do DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('MissedSchedules')
+
+    # Extrai o ID do agendamento a ser excluído da query string
+    schedule_id = event.get('queryStringParameters', {}).get('schedule_id')
+
+    if not schedule_id:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Error: 'schedule_id' not provided.")
+        }
+
+    try:
+        # Tenta excluir o item da tabela pelo ScheduleID
+        response = table.delete_item(
+            Key={
+                'ScheduleID': schedule_id
+            }
+        )
+
+        # Verifica se o item foi excluído com sucesso
+        if response.get('ResponseMetadata', {}).get('HTTPStatusCode') == 200:
+            return {
+                'statusCode': 200,
+                'body': json.dumps(f"Schedule {schedule_id} deleted successfully.")
+            }
+        else:
+            return {
+                'statusCode': 500,
+                'body': json.dumps("Failed to delete the schedule.")
+            }
+
+    except Exception as e:
+        # Retorna erro se a exclusão falhar
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error deleting schedule: {str(e)}")
+        }
+
+)
+
+
+PublishToIoT:(//essa funcao é acionada por um acheduller criado no Amazon EventBridge que roda a cada 1min.
+
+import json
+import boto3
+import datetime
+from boto3.dynamodb.conditions import Attr, Key
+
+# Configuração do cliente IoT
+iot_client = boto3.client('iot-data', region_name='us-east-2')  # Substitua pela sua região AWS
+
+# Tópico MQTT ao qual a ESP32 está inscrita
+MQTT_TOPIC = "esp32/sub"
+
+def lambda_handler(event, context):
+    # Inicializa o recurso DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table_schedules = dynamodb.Table('IrrigationSchedules')
+    table_config = dynamodb.Table('DeviceConfigurations')
+    table_sensor = dynamodb.Table('SensorData')
+    table_missed = dynamodb.Table('MissedSchedules')
+    
+    # Obtém o horário atual e ajusta para o fuso horário de Brasília (UTC-3)
+    now = datetime.datetime.utcnow()  # Obtém o horário UTC atual
+    now_brazil = now - datetime.timedelta(hours=3)  # Ajusta para UTC-3
+    current_time = now_brazil.strftime('%H:%M')  # Formato HH:MM
+    current_day = now_brazil.strftime('%A')  # Obtém o dia da semana (e.g., Monday)
+
+    # Escaneia a tabela para encontrar agendamentos que coincidem com o horário e dia atual
+    try:
+        response = table_schedules.scan(
+            FilterExpression=Attr('DaysOfWeek').contains(current_day) & Attr('StartTime').contains(current_time)
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying schedules from DynamoDB: {str(e)}")
+        }
+
+    schedules = response.get('Items', [])
+
+    if not schedules:
+        return {
+            'statusCode': 200,
+            'body': json.dumps("No schedules to execute at this time.")
+        }
+
+    # Para cada agendamento, verificar a configuração do dispositivo
+    for schedule in schedules:
+        device_id = schedule['DeviceID']
+
+        # Consulta a configuração do dispositivo
+        try:
+            config_response = table_config.get_item(Key={'DeviceID': device_id})
+            config = config_response.get('Item', {})
+            max_humidity = config.get('MaxHumidity')  # Obtém o valor de umidade máxima configurado
+        except Exception as e:
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error querying configuration from DynamoDB: {str(e)}")
+            }
+
+        # Consulta a última leitura do sensor de umidade
+        try:
+            # Consulta a leitura mais recente do sensor, ordenando pela timestamp (supondo que exista um campo de timestamp)
+            sensor_response = table_sensor.query(
+                KeyConditionExpression=Key('deviceId').eq(device_id),
+                ScanIndexForward=False,  # Ordena de forma decrescente para pegar a leitura mais recente
+                Limit=1  # Pega apenas a última leitura
+            )
+            sensor_data = sensor_response.get('Items', [])
+            current_humidity = float(sensor_data[0]['humidity']) if sensor_data else None
+        except Exception as e:
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error querying sensor data from DynamoDB: {str(e)}")
+            }
+
+        # Verifica se a umidade máxima está definida e compara com a leitura atual
+        if max_humidity is not None and current_humidity is not None:
+            if current_humidity > float(max_humidity):  # Converte max_humidity para float para garantir a comparação numérica
+                # Registra o agendamento como não executado devido à umidade acima do limite
+                try:
+                    table_missed.put_item(
+                        Item={
+                            'ScheduleID': schedule['ScheduleID'],
+                            'DeviceID': device_id,
+                            'Reason': 'Umidade acima do limite',
+                            'Timestamp': datetime.datetime.now().isoformat()
+                        }
+                    )
+                except Exception as e:
+                    return {
+                        'statusCode': 500,
+                        'body': json.dumps(f"Error saving missed schedule to DynamoDB: {str(e)}")
+                    }
+                continue  # Não executa o agendamento
+
+        # Se a umidade máxima não estiver definida ou estiver dentro do limite, executa o agendamento
+        try:
+            duration = int(schedule['Duration'])
+            command_on = {
+                "command": "on",
+                "duration": duration  # Passa a duração em minutos
+            }
+            iot_client.publish(
+                topic=MQTT_TOPIC,
+                qos=1,
+                payload=json.dumps(command_on)
+            )
+        except Exception as e:
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error publishing to MQTT: {str(e)}")
+            }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(f"Executed {len(schedules)} schedule(s) successfully.")
+    }
+
+),
+
+DeviceConfigurations:(
+import json
+import boto3
+
+def lambda_handler(event, context):
+    # Inicializa o cliente DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('DeviceConfigurations')
+
+    # Obtém os dados do evento
+    try:
+        body = json.loads(event['body'])
+        device_id = body['device_id']
+        max_humidity = body.get('max_humidity', None)  # Pode ser opcional
+        description = body.get('description', '')
+    except (KeyError, json.JSONDecodeError) as e:
+        return {
+            'statusCode': 400,
+            'body': json.dumps(f"Invalid input format: {str(e)}")
+        }
+
+    # Insere ou atualiza a configuração na tabela
+    try:
+        table.put_item(
+            Item={
+                'DeviceID': device_id,
+                'MaxHumidity': max_humidity,
+                'Description': description
+            }
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error saving configuration: {str(e)}")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(f"Configuration for device {device_id} saved successfully.")
+    }
+
+),
+GetMissedSchedules:(
+import json
+import boto3
+from boto3.dynamodb.conditions import Key
+
+def lambda_handler(event, context):
+    # Inicializa o cliente DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('MissedSchedules')  # Nome da tabela
+
+    try:
+        # Realiza a leitura dos itens da tabela
+        response = table.scan()
+        missed_schedules = response.get('Items', [])
+
+        # Retorna os agendamentos não executados
+        return {
+            'statusCode': 200,
+            'body': json.dumps(missed_schedules)
+        }
+    except Exception as e:
+        # Retorna o erro, se houver
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying MissedSchedules: {str(e)}")
+        }
+
+)
+
+UpdateDeviceConfiguration:(
+import json
+import boto3
+
+def lambda_handler(event, context):
+    # Inicializa o cliente DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('DeviceConfigurations')
+
+    # Obtém os dados do evento
+    try:
+        body = json.loads(event['body'])
+        device_id = body['device_id']
+        max_humidity = body.get('max_humidity')  # Pode ser None se não enviado
+        description = body.get('description')  # Pode ser None se não enviado
+    except (KeyError, json.JSONDecodeError) as e:
+        return {
+            'statusCode': 400,
+            'body': json.dumps(f"Invalid input format: {str(e)}")
+        }
+
+    # Construir a expressão de atualização dinamicamente com base nos parâmetros enviados
+    update_expression = "SET "
+    expression_attribute_values = {}
+    
+    if max_humidity is not None:
+        update_expression += "MaxHumidity = :max_humidity, "
+        expression_attribute_values[':max_humidity'] = max_humidity
+    
+    if description is not None:
+        update_expression += "Description = :description, "
+        expression_attribute_values[':description'] = description
+
+    # Remove a vírgula final da expressão
+    update_expression = update_expression.rstrip(', ')
+
+    # Se nenhuma alteração for enviada, retorna erro
+    if not expression_attribute_values:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("No update parameters provided.")
+        }
+
+    # Atualiza a configuração na tabela
+    try:
+        table.update_item(
+            Key={'DeviceID': device_id},
+            UpdateExpression=update_expression,
+            ExpressionAttributeValues=expression_attribute_values
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error updating configuration: {str(e)}")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(f"Configuration for device {device_id} updated successfully.")
+    }
+)
+.
+
+
+//Agora vou enviar os detalhes das apis desenvolvidas, seus endpoints e o formato do payload:
+
+(nome:"IrrigationAPI"
+
+ARN:"arn:aws:execute-api:us-east-2:851725302756:rqqw3ppogh/*/DELETE/schedules"
+Invoke URL: "https://rqqw3ppogh.execute-api.us-east-2.amazonaws.com/prod"
+//Função: essa api é rsponsavel por criar e exluir agendamentos, ela tem integração com a função lambda "DeleteScheduleById" e a "IrrigationScheduler".
+
+endpoints: 
+url do endpoint post: "https://rqqw3ppogh.execute-api.us-east-2.amazonaws.com/prod/schedules"
+formato do payload: "device_id=ESP32&start_time=2024-09-03T00:59:00Z&duration=5&days_of_week=Monday,Wednesday"//tipo text, pois com json não estava funcionando.
+retorno: "{
+    "statusCode": 200,
+    "body": "{\"message\": \"Schedule created successfully\", \"schedule_id\": \"a2294512-3b0f-4230-8c62-5b8c28fcd14e\"}"
+
+}"
+
+url do endpoint delete: "https://rqqw3ppogh.execute-api.us-east-2.amazonaws.com/prod/schedules"
+formato do payload: "{
+  "schedule_id": "d3753b90-170f-4641-843e-f8c745d1c41c"
+}".
+retorno: "Schedule with ID 'd3753b90-170f-4641-843e-f8c745d1c41c' deleted successfully"
+
+
+url do endpoint get: "https://rqqw3ppogh.execute-api.us-east-2.amazonaws.com/prod/schedules".
+
+retorno:"retorna todos os agendamentos"
+no integratio responses ela possui um Mapping templates do tipo application/json, com Template body vazio. e no Method responses ela possui um Response body do tipo application/json Model empty
+// acredito que isso esteja causando algum erro na api, pois nao consigo filtrar por um id especifico, documentação da pagina da aws: "When a client calls a method of your API, the response contains an HTTP status code, headers, and a response body.
+
+For non-proxy integrations, you must specify a method response status code. Optionally, you can specify response parameters and define the format of the response body. You can map response parameters from the integration response headers, or set response parameters to static values. To define the format of the response body, use a method response model.
+
+For proxy integrations, API Gateway automatically passes the backend response to the method response."
+
+)
+
+// proxima api:
+
+(nome:"SensorDataAPI"
+ARN:"arn:aws:execute-api:us-east-2:851725302756:gyipak1034/*/GET/sensor-data"
+Invoke URL: "https://gyipak1034.execute-api.us-east-2.amazonaws.com/prod"
+//Função: essa api é rsponsavel por enviar os dados de registro do sensor integrado ao esp32, ela permite aplicar filtro de data para enviar as leituras de umidade e temperatura realizada em um intervalo de tempo, ela tem integração com a função lambda "GetSensorDataFunction".
+
+endpoints: 
+url do endpoint post: "https://gyipak1034.execute-api.us-east-2.amazonaws.com/prod/sensor-data?start_time=1725131048&end_time=1725131068"
+retorno: "{
+    "statusCode": 200,
+    "body": "[{\"humidity\": \" 79.39\", \"deviceId\": \"ESP32\", \"temperature\": \" 22.49\", \"timestamp_iso8601\": \"2024-08-31T16:04:08Z\", \"timestamp\": \"1725131048\"}, {\"humidity\": \" 79.60\", \"deviceId\": \"ESP32\", \"temperature\": \" 22.45\", \"timestamp_iso8601\": \"2024-08-31T16:04:18Z\", \"timestamp\": \"1725131058\"}, {\"humidity\": \" 79.86\", \"deviceId\": \"ESP32\", \"temperature\": \" 22.46\", \"timestamp_iso8601\": \"2024-08-31T16:04:28Z\", \"timestamp\": \"1725131068\"}]"
+}"
+//obs: esta api esta funcionando corretamente e estou testando pelo software postman.
+
+(nome:"ESP32ConfigAPI"
+arns:"aws:execute-api:us-east-2:851725302756:5k47daf9e0/*/POST/configurations",arn:aws:execute-api:us-east-2:851725302756:5k47daf9e0/*/PUT/configurations.
+Invoke URL:"https://5k47daf9e0.execute-api.us-east-2.amazonaws.com/prod/configurations"
+//Função: essa api é responsável receber ao configurações para a placa esp32, como:"device_id","max_humidity","description". ela tem integração com a função lambda "DeviceConfigurations" e a UpdateDeviceConfiguration"
+
+endpoints: 
+url do endpoint post: "https://5k47daf9e0.execute-api.us-east-2.amazonaws.com/prod/configurations",
+payload:"{
+  "device_id": "ESP32",
+  "max_humidity": 70,
+  "description": "Sistema de irrigação da horta"
+}"
+retorno:"Configuration for device ESP32 saved successfully."
+
+url do endpoint put: "https://5k47daf9e0.execute-api.us-east-2.amazonaws.com/prod/configurations",
+payload:"{
+  "device_id": "ESP32",
+  "max_humidity": 10,
+  "description": "Atualização da descrição do dispositivo"
+}
+retorno:"Configuration for device ESP32 updated successfully."
+
+//obs: esta api esta funcionando corretamente e estou testando pelo software postman.
+
+
+(nome da api :"GetMissedSchedules" 
+url do endpoint get:"https://gu6rjw5kv0.execute-api.us-east-2.amazonaws.com/prod/GetMissedSchedules"
+url do endpoint delete:"https://gu6rjw5kv0.execute-api.us-east-2.amazonaws.com/prod/DeleteMissedSchedule"
+
+arn:aws:execute-api:us-east-2:851725302756:gu6rjw5kv0/*/GET/GetMissedSchedules
+
+)
+
+(nome:"ESP32ConfigAPI"
+url post:"https://5k47daf9e0.execute-api.us-east-2.amazonaws.com/prod/configurations"
+url put:"https://5k47daf9e0.execute-api.us-east-2.amazonaws.com/prod/configurations"
+) 
+
+// chat gpt, agora vou enviar os nomes das tabelas do dynamodb que estou usando no projeto:
+
+(
+nome: "IrrigationSchedules"
+Partition key: "ScheduleID (String)"
+Amazon Resource Name (ARN): "arn:aws:dynamodb:us-east-2:851725302756:table/IrrigationSchedules"
+campos e exemplo de dado salvo nessa tabela: 
+
+"ScheduleID" //campo responsavel por salvar o id do agendamento que é gerado pela funcao lambda, exempo de como o dado fica: "a2294512-3b0f-4230-8c62-5b8c28fcd14e",
+
+"CreatedAt"//campo responsavel por salvar a data e hora de quando o agendamento foi criado, pretendo usar esse campo para usar em filtros de seleçao ou organizar os agendamentos por ordem de criação, exemplo de como o dado fica: "2024-09-01T21:45:18.109352Z",
+
+"DaysOfWeek"//campo responsavel por armazenar os dias da semana em que o agendamento deve se repetir no horario definido pelo usuario, exempo de como o dado fica: "Monday,Wednesday,Friday",
+
+"DeviceID"//campo responsavel por salvar o nome da placa esp32 responsavel que esta associada ao agendamento, no momento eu so vou usar uma placa, entao o device id vai ser sempre o mesmo "ESP32", exempo de como o dado fica: "ESP32",
+
+"Duration"//campo responsavel por armazenar o tempo que a valvula de agua ou o led deve ficar ligado em minutos, exempo de como o dado fica:"5",
+
+"StartTime"//campo responsavel por armazenar o horario em que a irrigação deve começar, ou seja, a hora e minuto exato em que o led ou valvula deve ligar, exempo de como o dado fica: "2024-09-03T00:59:00Z".
+
+//proxima tabela
+
+nome: "SensorData"
+Partition key: "deviceId (String)"
+Sort key: "timestamp (Number)"
+Amazon Resource Name (ARN): "arn:aws:dynamodb:us-east-2:851725302756:table/SensorData"
+campos e exemplo de dado salvo nessa tabela:
+
+"deviceId"//campo responsavel por salvar o nome da placa esp32 responsavel que esta associada ao agendamento, no momento eu so vou usar uma placa, entao o device id vai ser sempre o mesmo "ESP32", exempo de como o dado fica: "ESP32",
+
+"timestamp"//campo responsavel por salvar a data em que a leitura do sensor foi realizada, esse campo salva a data no formato epoch, exempo de como o dado fica:"1725235492",
+
+"humidity"//campo responsavel por salvar o valor da leitura da umidade, exempo de como o dado fica:"66.94",
+
+"temperature"//campo responsavel por salvar o valor da leitura da temperatura, exempo de como o dado fica:"20.95",
+,
+
+"timestamp_iso8601"//campo responsavel por salvar a data em que a leitura do sensor foi realizada no formato iso8601, para facilitar a leitura feita pelo usuario, exempo de como o dado fica:"2024-09-01T21:04:52-0300".
+)
+
+//proxima tabela
+
+nome:"DeviceConfigurations"
+Partition key:"DeviceID (String)"
+Amazon Resource Name (ARN):"arn:aws:dynamodb:us-east-2:851725302756:table/DeviceConfigurations"
+campos e exemplo de dado salvo nessa tabela:
+"DeviceID"//campo responsavel por salvar o nome da placa esp32 responsavel que esta associada ao agendamento, no momento eu so vou usar uma placa, entao o device id vai ser sempre o mesmo "ESP32", exempo de como o dado fica: "ESP32",
+"Description"//campo responsável por armazenar uma descrição fornecida pelo usuário, 
+"MaxHumidity"//campo responsável por armazenar o valor da umidade máxima desejada pelo usuário.
+
+
+//proxima tabela
+
+nome:"MissedSchedules"
+Partition key:"ScheduleID (String)"
+Amazon Resource Name (ARN):"arn:aws:dynamodb:us-east-2:851725302756:table/MissedSchedules"
+campos e exemplo de dado salvo nessa tabela:
+"ScheduleID"//camporesponsavel por salvar o id do agendamento que nao foi executado,
+"DeviceID"//campo responsavel por salvar o nome da placa esp32 responsavel que esta associada ao agendamento, no momento eu so vou usar uma placa, entao o device id vai ser sempre o mesmo "ESP32", exempo de como o dado fica: "ESP32",,
+"Reason"//motivo da nao execução do agendamento, exemplo: "Umidade acima do limite",
+"Timestamp"//é utilizado para registrar a data e hora exata em que um agendamento deveria ter sido executado, mas não foi, devido a alguma condição impeditiva, como a umidade estar acima do limite desejado. 

@@ -1,0 +1,664 @@
+FUNCOES LAMBDA DO PROJETO:
+
+DeleteESP32Data[import json
+import boto3
+from decimal import Decimal
+
+def decimal_default(obj):
+    """Função para converter objetos Decimal em int ou float."""
+    if isinstance(obj, Decimal):
+        if obj % 1 == 0:
+            return int(obj)
+        else:
+            return float(obj)
+    raise TypeError
+
+def batch_delete(table, items):
+    """Função para excluir itens em lotes de até 25 usando BatchWriteItem."""
+    with table.batch_writer() as batch:
+        for item in items:
+            batch.delete_item(
+                Key={
+                    'deviceId': item['deviceId'],
+                    'timestamp': item['timestamp']
+                }
+            )
+
+def lambda_handler(event, context):
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('SensorData')  # Substitua pelo nome correto da tabela
+
+    deleted_items = 0
+    limit = 10000  # Limita a 1000 itens por execução
+
+    try:
+        # 1. Scan para obter até 1000 itens da tabela
+        response = table.scan(Limit=limit)
+        items = response.get('Items', [])
+
+        # Verifica se há mais páginas de resultados
+        last_evaluated_key = response.get('LastEvaluatedKey')
+
+        # 2. Divide os itens em lotes de até 25 para exclusão
+        for i in range(0, len(items), 25):
+            batch = items[i:i + 25]  # Pega até 25 itens por vez
+            batch_delete(table, batch)
+            deleted_items += len(batch)
+
+        # Retorna a chave para continuar a exclusão em outra execução
+        return {
+            'statusCode': 200,
+            'body': json.dumps({
+                'message': f"{deleted_items} itens foram excluídos com sucesso.",
+                'last_evaluated_key': last_evaluated_key
+            }, default=decimal_default)
+        }
+
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Erro ao excluir itens: {str(e)}")
+        }],
+
+DeviceConfigurations[import json
+import boto3
+
+def lambda_handler(event, context):
+    # Inicializa o cliente DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('DeviceConfigurations')
+
+    # Obtém os dados do evento
+    try:
+        body = json.loads(event['body'])
+        device_id = body['device_id']
+        max_humidity = body.get('max_humidity', None)  # Pode ser opcional
+        description = body.get('description', '')
+    except (KeyError, json.JSONDecodeError) as e:
+        return {
+            'statusCode': 400,
+            'body': json.dumps(f"Invalid input format: {str(e)}")
+        }
+
+    # Insere ou atualiza a configuração na tabela
+    try:
+        table.put_item(
+            Item={
+                'DeviceID': device_id,
+                'MaxHumidity': max_humidity,
+                'Description': description
+            }
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error saving configuration: {str(e)}")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(f"Configuration for device {device_id} saved successfully.")
+    }
+],
+
+DeleteScheduleById[import json
+import boto3
+
+def lambda_handler(event, context):
+    # Inicializando o recurso DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('IrrigationSchedules')
+    
+    # Extrair o ScheduleID do corpo da requisição
+    try:
+        body = json.loads(event['body'])
+        schedule_id = body['schedule_id']
+    except KeyError:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Missing 'schedule_id' in request body")
+        }
+    except json.JSONDecodeError:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Invalid JSON format")
+        }
+
+    # Deletar o item da tabela do DynamoDB
+    try:
+        response = table.delete_item(
+            Key={
+                'ScheduleID': schedule_id
+            }
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error deleting item from DynamoDB: {str(e)}")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(f"Schedule with ID '{schedule_id}' deleted successfully")
+    }],
+
+IrrigationScheduler[import json
+import boto3
+from datetime import datetime, timedelta
+from uuid import uuid4  # Importação corrigida
+
+def lambda_handler(event, context):
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('IrrigationSchedules')
+
+    # Recebendo os dados do evento
+    body = event.get('body')
+    if not body:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Request body is missing")
+        }
+
+    # Converter o corpo do texto para um dicionário
+    try:
+        data = dict(item.split('=') for item in body.split('&'))
+    except Exception as e:
+        return {
+            'statusCode': 400,
+            'body': json.dumps(f"Error parsing request body: {str(e)}")
+        }
+
+    device_id = data.get('device_id')
+    start_time = data.get('start_time')
+    duration = data.get('duration')
+    days_of_week = data.get('days_of_week')
+
+    # Verificar se todos os parâmetros necessários estão presentes
+    if not all([device_id, start_time, duration, days_of_week]):
+        return {
+            'statusCode': 400,
+            'body': json.dumps("All parameters (device_id, start_time, duration, days_of_week) must be provided")
+        }
+
+    # Gerar um identificador único para o agendamento
+    schedule_id = str(uuid4())
+
+    # Adicionar a data de criação em UTC
+    created_at_utc = datetime.utcnow().isoformat() + 'Z'
+
+    # Ajustar para o horário de Brasília (UTC-3)
+    created_at_brt = datetime.utcnow() - timedelta(hours=3)
+    created_at_brt = created_at_brt.isoformat() + 'Z'
+
+    # Preparar os dados para serem salvos
+    item = {
+        'ScheduleID': schedule_id,
+        'DeviceID': device_id,
+        'StartTime': start_time,
+        'Duration': duration,
+        'DaysOfWeek': days_of_week,
+        'CreatedAt': created_at_brt  # Usando horário de Brasília
+    }
+
+    # Salvar os dados na tabela do DynamoDB
+    try:
+        table.put_item(Item=item)
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error saving item to DynamoDB: {str(e)}")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps({
+            'message': 'Schedule created successfully',
+            'schedule_id': schedule_id
+        })
+    }
+],
+
+DeleteMissedSchedule[import json
+import boto3
+
+def lambda_handler(event, context):
+    # Inicializa o recurso do DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('MissedSchedules')
+
+    # Extrai o ID do agendamento a ser excluído da query string
+    schedule_id = event.get('queryStringParameters', {}).get('schedule_id')
+
+    if not schedule_id:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Error: 'schedule_id' not provided.")
+        }
+
+    try:
+        # Tenta excluir o item da tabela pelo ScheduleID
+        response = table.delete_item(
+            Key={
+                'ScheduleID': schedule_id
+            }
+        )
+
+        # Verifica se o item foi excluído com sucesso
+        if response.get('ResponseMetadata', {}).get('HTTPStatusCode') == 200:
+            return {
+                'statusCode': 200,
+                'body': json.dumps(f"Schedule {schedule_id} deleted successfully.")
+            }
+        else:
+            return {
+                'statusCode': 500,
+                'body': json.dumps("Failed to delete the schedule.")
+            }
+
+    except Exception as e:
+        # Retorna erro se a exclusão falhar
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error deleting schedule: {str(e)}")
+        }
+],
+
+UpdateDeviceConfiguration[import json
+import boto3
+
+def lambda_handler(event, context):
+    # Inicializa o cliente DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('DeviceConfigurations')
+
+    # Obtém os dados do evento
+    try:
+        body = json.loads(event['body'])
+        device_id = body['device_id']
+        max_humidity = body.get('max_humidity')  # Pode ser None se não enviado
+        description = body.get('description')  # Pode ser None se não enviado
+    except (KeyError, json.JSONDecodeError) as e:
+        return {
+            'statusCode': 400,
+            'body': json.dumps(f"Invalid input format: {str(e)}")
+        }
+
+    # Construir a expressão de atualização dinamicamente com base nos parâmetros enviados
+    update_expression = "SET "
+    expression_attribute_values = {}
+    
+    if max_humidity is not None:
+        update_expression += "MaxHumidity = :max_humidity, "
+        expression_attribute_values[':max_humidity'] = max_humidity
+    
+    if description is not None:
+        update_expression += "Description = :description, "
+        expression_attribute_values[':description'] = description
+
+    # Remove a vírgula final da expressão
+    update_expression = update_expression.rstrip(', ')
+
+    # Se nenhuma alteração for enviada, retorna erro
+    if not expression_attribute_values:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("No update parameters provided.")
+        }
+
+    # Atualiza a configuração na tabela
+    try:
+        table.update_item(
+            Key={'DeviceID': device_id},
+            UpdateExpression=update_expression,
+            ExpressionAttributeValues=expression_attribute_values
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error updating configuration: {str(e)}")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(f"Configuration for device {device_id} updated successfully.")
+    }],
+
+GetMissedSchedules[import json
+import boto3
+from boto3.dynamodb.conditions import Key
+
+def lambda_handler(event, context):
+    # Inicializa o cliente DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('MissedSchedules')  # Nome da tabela
+
+    try:
+        # Realiza a leitura dos itens da tabela
+        response = table.scan()
+        missed_schedules = response.get('Items', [])
+
+        # Retorna os agendamentos não executados
+        return {
+            'statusCode': 200,
+            'body': json.dumps(missed_schedules)
+        }
+    except Exception as e:
+        # Retorna o erro, se houver
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying MissedSchedules: {str(e)}")
+        }],
+
+
+GetScheduleById[import json
+import boto3
+from boto3.dynamodb.conditions import Key
+from decimal import Decimal
+
+def lambda_handler(event, context):
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('IrrigationSchedules')
+
+    # Função para converter Decimal para float
+    def convert_decimal(item):
+        if isinstance(item, list):
+            return [convert_decimal(i) for i in item]
+        elif isinstance(item, dict):
+            return {k: convert_decimal(v) for k, v in item.items()}
+        elif isinstance(item, Decimal):
+            return float(item)
+        else:
+            return item
+
+    # Recebe o ScheduleID da query string, se fornecido
+    schedule_id = event.get('queryStringParameters', {}).get('ScheduleID')
+    
+    # Depuração para garantir que o ScheduleID foi recebido corretamente
+    print(f"Received ScheduleID: {schedule_id}")
+    
+    # Se ScheduleID for fornecido, busca um agendamento específico
+    if schedule_id:
+        try:
+            response = table.get_item(Key={'ScheduleID': schedule_id})
+            item = response.get('Item', None)
+            if not item:
+                return {
+                    'statusCode': 404,
+                    'body': json.dumps({"message": "Schedule not found"})
+                }
+            item = convert_decimal(item)  # Converte Decimal para float
+        except Exception as e:
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error querying DynamoDB: {str(e)}")
+            }
+        return {
+            'statusCode': 200,
+            'body': json.dumps(item)
+        }
+    
+    # Se nenhum ScheduleID for fornecido, lista todos os agendamentos
+    try:
+        response = table.scan()
+        schedules = response.get('Items', [])
+        schedules = convert_decimal(schedules)  # Converte Decimal para float
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying DynamoDB: {str(e)}")
+        }
+
+    # Verifica se encontrou agendamentos
+    if not schedules:
+        return {
+            'statusCode': 404,
+            'body': json.dumps("No schedules found")
+        }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(schedules)
+    }
+],
+
+GetSensorDataByTimestamp[import json
+import boto3
+from boto3.dynamodb.conditions import Key, Attr
+
+def lambda_handler(event, context):
+    # Inicializa o recurso do DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('SensorData')  # Substitua pelo nome correto da tabela
+
+    # Obtém os parâmetros de consulta da URL
+    query_params = event.get('queryStringParameters', {})
+    start_time = query_params.get('start_time')
+    end_time = query_params.get('end_time')
+
+    # Se os parâmetros de tempo estiverem ausentes, retorna todos os dados
+    if not start_time and not end_time:
+        try:
+            # Faz um scan na tabela para retornar todos os registros
+            response = table.scan()
+            data = response.get('Items', [])
+
+            # Verifica se há dados no retorno
+            if not data:
+                return {
+                    'statusCode': 404,
+                    'body': json.dumps("No data found in the database.")
+                }
+
+            return {
+                'statusCode': 200,
+                'body': json.dumps(data, default=str)
+            }
+        except Exception as e:
+            print(f"Error scanning DynamoDB: {str(e)}")
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error scanning DynamoDB: {str(e)}")
+            }
+
+    # Validação de parâmetros
+    try:
+        start_time = int(start_time)
+        end_time = int(end_time)
+    except (TypeError, ValueError):
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Invalid parameters: 'start_time' and 'end_time' must be integers in epoch format.")
+        }
+
+    # Consulta o DynamoDB com o intervalo de timestamp fornecido
+    try:
+        response = table.query(
+            KeyConditionExpression=Key('deviceId').eq('ESP32') & Key('timestamp').between(start_time, end_time)
+        )
+        data = response.get('Items', [])
+
+        # Verifica se a consulta retornou algum dado
+        if not data:
+            return {
+                'statusCode': 404,
+                'body': json.dumps("No data found for the given time range.")
+            }
+
+        return {
+            'statusCode': 200,
+            'body': json.dumps(data, default=str)
+        }
+    except Exception as e:
+        print(f"Error querying DynamoDB: {str(e)}")
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying DynamoDB: {str(e)}")
+        }],
+GetSensorDataFunction[import json
+import boto3
+from boto3.dynamodb.conditions import Key
+from decimal import Decimal
+
+def lambda_handler(event, context):
+    dynamodb = boto3.resource('dynamodb')
+    table = dynamodb.Table('SensorData')
+    
+    # Recebendo os parâmetros de consulta
+    start_time = event.get('start_time')
+    end_time = event.get('end_time')
+    
+    print(f"Received start_time: {start_time}")
+    print(f"Received end_time: {end_time}")
+    
+    # Caso os parâmetros não sejam fornecidos, atribua valores padrão
+    if start_time is None or end_time is None:
+        return {
+            'statusCode': 400,
+            'body': json.dumps("start_time and end_time must be provided")
+        }
+    
+    # Convertendo os parâmetros para Decimal
+    try:
+        start_time = Decimal(start_time)
+        end_time = Decimal(end_time)
+    except (ValueError, TypeError):
+        return {
+            'statusCode': 400,
+            'body': json.dumps("Invalid time format")
+        }
+    
+    # Realizando a consulta no DynamoDB
+    try:
+        response = table.scan(
+            FilterExpression=Key('timestamp').between(start_time, end_time)
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying DynamoDB: {str(e)}")
+        }
+    
+    # Serializando os dados da resposta para JSON
+    items = response['Items']
+    
+    return {
+        'statusCode': 200,
+        'body': json.dumps(items, default=str)
+    }],
+PublishToIoT[import json
+import boto3
+import datetime
+from boto3.dynamodb.conditions import Attr, Key
+
+# Configuração do cliente IoT
+iot_client = boto3.client('iot-data', region_name='us-east-2')  # Substitua pela sua região AWS
+
+# Tópico MQTT ao qual a ESP32 está inscrita
+MQTT_TOPIC = "esp32/sub"
+
+def lambda_handler(event, context):
+    # Inicializa o recurso DynamoDB
+    dynamodb = boto3.resource('dynamodb')
+    table_schedules = dynamodb.Table('IrrigationSchedules')
+    table_config = dynamodb.Table('DeviceConfigurations')
+    table_sensor = dynamodb.Table('SensorData')
+    table_missed = dynamodb.Table('MissedSchedules')
+    
+    # Obtém o horário atual e ajusta para o fuso horário de Brasília (UTC-3)
+    now = datetime.datetime.utcnow()  # Obtém o horário UTC atual
+    now_brazil = now - datetime.timedelta(hours=3)  # Ajusta para UTC-3
+    current_time = now_brazil.strftime('%H:%M')  # Formato HH:MM
+    current_day = now_brazil.strftime('%A')  # Obtém o dia da semana (e.g., Monday)
+
+    # Escaneia a tabela para encontrar agendamentos que coincidem com o horário e dia atual
+    try:
+        response = table_schedules.scan(
+            FilterExpression=Attr('DaysOfWeek').contains(current_day) & Attr('StartTime').contains(current_time)
+        )
+    except Exception as e:
+        return {
+            'statusCode': 500,
+            'body': json.dumps(f"Error querying schedules from DynamoDB: {str(e)}")
+        }
+
+    schedules = response.get('Items', [])
+
+    if not schedules:
+        return {
+            'statusCode': 200,
+            'body': json.dumps("No schedules to execute at this time.")
+        }
+
+    # Para cada agendamento, verificar a configuração do dispositivo
+    for schedule in schedules:
+        device_id = schedule['DeviceID']
+
+        # Consulta a configuração do dispositivo
+        try:
+            config_response = table_config.get_item(Key={'DeviceID': device_id})
+            config = config_response.get('Item', {})
+            max_humidity = config.get('MaxHumidity')  # Obtém o valor de umidade máxima configurado
+        except Exception as e:
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error querying configuration from DynamoDB: {str(e)}")
+            }
+
+        # Consulta a última leitura do sensor de umidade
+        try:
+            # Consulta a leitura mais recente do sensor, ordenando pela timestamp (supondo que exista um campo de timestamp)
+            sensor_response = table_sensor.query(
+                KeyConditionExpression=Key('deviceId').eq(device_id),
+                ScanIndexForward=False,  # Ordena de forma decrescente para pegar a leitura mais recente
+                Limit=1  # Pega apenas a última leitura
+            )
+            sensor_data = sensor_response.get('Items', [])
+            current_humidity = float(sensor_data[0]['humidity']) if sensor_data else None
+        except Exception as e:
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error querying sensor data from DynamoDB: {str(e)}")
+            }
+
+        # Verifica se a umidade máxima está definida e compara com a leitura atual
+        if max_humidity is not None and current_humidity is not None:
+            if current_humidity > float(max_humidity):  # Converte max_humidity para float para garantir a comparação numérica
+                # Registra o agendamento como não executado devido à umidade acima do limite
+                try:
+                    table_missed.put_item(
+                        Item={
+                            'ScheduleID': schedule['ScheduleID'],
+                            'DeviceID': device_id,
+                            'Reason': 'Umidade acima do limite',
+                            'Timestamp': datetime.datetime.now().isoformat()
+                        }
+                    )
+                except Exception as e:
+                    return {
+                        'statusCode': 500,
+                        'body': json.dumps(f"Error saving missed schedule to DynamoDB: {str(e)}")
+                    }
+                continue  # Não executa o agendamento
+
+        # Se a umidade máxima não estiver definida ou estiver dentro do limite, executa o agendamento
+        try:
+            duration = int(schedule['Duration'])
+            command_on = {
+                "command": "on",
+                "duration": duration  # Passa a duração em minutos
+            }
+            iot_client.publish(
+                topic=MQTT_TOPIC,
+                qos=1,
+                payload=json.dumps(command_on)
+            )
+        except Exception as e:
+            return {
+                'statusCode': 500,
+                'body': json.dumps(f"Error publishing to MQTT: {str(e)}")
+            }
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps(f"Executed {len(schedules)} schedule(s) successfully.")
+    }].
